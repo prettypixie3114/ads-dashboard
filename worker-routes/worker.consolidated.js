@@ -154,6 +154,15 @@ async function handleGoogleAds(env, since, until, cors) {
   }
 }
 __name(handleGoogleAds, "handleGoogleAds");
+/* An order is an exchange if ANY of: name starts "EXC", tag
+   "EXCHANGE_ORDER"/"exchange order" (any case), or note starts
+   "Exchange Order against order". */
+function isExchangeOrder(o) {
+  if (/^EXC/i.test(String(o.name || ""))) return true;
+  if ((o.tags || []).some((t) => /^exchange[ _]order$/i.test(String(t).trim()))) return true;
+  return /^\s*Exchange Order against order/i.test(String(o.note || ""));
+}
+__name(isExchangeOrder, "isExchangeOrder");
 async function handleShopify(env, since, until, cors) {
   const missing = ["SHOPIFY_STORE_DOMAIN", "SHOPIFY_ADMIN_TOKEN"].filter((k) => !env[k]);
   if (missing.length) {
@@ -172,7 +181,9 @@ async function handleShopify(env, since, until, cors) {
   }
   const version = env.SHOPIFY_API_VERSION || "2025-10";
   const endpoint = `https://${domain}/admin/api/${version}/graphql.json`;
-  const shopifyql = `FROM sales SHOW orders, gross_sales, discounts, returns, net_sales, shipping_charges, taxes, total_sales, average_order_value SINCE ${since} UNTIL ${until}`;
+  /* Per-order rows (GROUP BY order_name) so exchange orders can be dropped
+     BEFORE anything is summed. Every total below is a sum over these rows. */
+  const shopifyql = `FROM sales SHOW orders, gross_sales, discounts, returns, net_sales, shipping_charges, taxes, total_sales, average_order_value GROUP BY order_name SINCE ${since} UNTIL ${until} LIMIT 100000`;
   const gql = `
     query ShopifyqlSales($q: String!) {
       shopifyqlQuery(query: $q) {
@@ -180,12 +191,6 @@ async function handleShopify(env, since, until, cors) {
         tableData { columns { name } rows }
       }
     }`;
-  /* Units sold = gross units ordered − units on cancelled orders. Returns
-     and exchanges are deliberately NOT subtracted (ShopifyQL net_items_sold
-     does subtract them, so it isn't used). Read straight from Orders: every
-     non-test order created in the range (store timezone), summing
-     subtotalLineItemsQuantity, then splitting out cancelled orders. Runs in
-     parallel and is non-fatal — a failure here only blanks the units card. */
   const adminGql = async (query, variables) => {
     const ar = await fetch(endpoint, {
       method: "POST",
@@ -196,25 +201,25 @@ async function handleShopify(env, since, until, cors) {
     if (ad.errors) throw new Error(JSON.stringify(ad.errors).slice(0, 300));
     return ad.data;
   };
-  const unitsP = (async () => {
+  /* Orders created in the range (store timezone): needed to classify
+     exchanges by tag/note and for Units Sold. Runs in parallel with the
+     ShopifyQL query. Non-fatal: on failure, exchanges fall back to the
+     order-name check only and Units Sold is blank. */
+  const ordersP = (async () => {
     const tz = (await adminGql("{ shop { timezoneOffset } }")).shop.timezoneOffset || "+0000";
     const off = tz.replace(/^([+-]\d{2})(\d{2})$/, "$1:$2");
     const untilNext = new Date(Date.parse(until + "T00:00:00Z") + 864e5).toISOString().slice(0, 10);
     const search = `created_at:>='${since}T00:00:00${off}' created_at:<'${untilNext}T00:00:00${off}'`;
-    let gross = 0, cancelled = 0, after = null;
+    const list = [];
+    let after = null;
     for (let page = 0; page < 40; page++) {
       const d = await adminGql(`query($q: String!, $after: String) {
         orders(first: 250, after: $after, query: $q) {
-          nodes { test cancelledAt subtotalLineItemsQuantity }
+          nodes { name tags note test cancelledAt subtotalLineItemsQuantity currentSubtotalLineItemsQuantity }
           pageInfo { hasNextPage endCursor }
         } }`, { q: search, after });
-      for (const o of d.orders.nodes) {
-        if (o.test) continue;
-        const qn = Number(o.subtotalLineItemsQuantity) || 0;
-        gross += qn;
-        if (o.cancelledAt) cancelled += qn;
-      }
-      if (!d.orders.pageInfo.hasNextPage) return { unitsSold: gross - cancelled, unitsGross: gross, unitsCancelled: cancelled };
+      list.push(...d.orders.nodes);
+      if (!d.orders.pageInfo.hasNextPage) return { list };
       after = d.orders.pageInfo.endCursor;
     }
     throw new Error("too many orders in range (>10,000) for units count");
@@ -228,7 +233,7 @@ async function handleShopify(env, since, until, cors) {
         msg += ` | token app "${ins.app.title}" scopes: ${ins.accessScopes.map((x) => x.handle).join(", ")}`;
       } catch (_) {}
     }
-    return { unitsSold: null, unitsError: msg };
+    return { list: null, error: msg };
   });
   try {
     const r = await fetch(endpoint, {
@@ -259,28 +264,78 @@ async function handleShopify(env, since, until, cors) {
       return json({ error: `ShopifyQL parse error: ${q.parseErrors.join("; ")}` }, 400, cors);
     }
     const rows = q && q.tableData && q.tableData.rows || [];
-    const row = rows[0] || {};
     const num = (v) => {
       const n = parseFloat(v);
       return Number.isFinite(n) ? n : 0;
     };
-    const totals = {
-      orders: Math.round(num(row.orders)),
-      grossSales: num(row.gross_sales),
-      discounts: Math.abs(num(row.discounts)),
-      returns: Math.abs(num(row.returns)),
-      netSales: num(row.net_sales),
-      shippingCharges: num(row.shipping_charges),
-      taxes: num(row.taxes),
-      totalSales: num(row.total_sales),
-      averageOrderValue: num(row.average_order_value)
+    const orders = await ordersP;
+    if (orders.error) console.error("[worker] handleShopify orders query failed:", orders.error);
+
+    /* ── Exchange filter: applied ONCE, here. ──
+       An exchange books two things: the EXC order (a new "sale") and a return
+       on the ORIGINAL order. Both are removed, so an exchange nets to zero
+       instead of inflating Gross/Orders or deflating Net via Reversals. */
+    const exchangeNames = new Set();   // EXC orders to drop entirely
+    const exchangeOrigins = new Set(); // originals whose returns are exchange returns
+    const noteOrigin = /against order\s*:?\s*(#\d+)/i;
+    const markExchange = (o) => {
+      exchangeNames.add(o.name);
+      const m = /^EXC(\d+)/i.exec(o.name || "");
+      if (m) exchangeOrigins.add("#" + m[1]);
+      (o.tags || []).forEach((t) => { if (/^#\d+$/.test(String(t).trim())) exchangeOrigins.add(String(t).trim()); });
+      const n = noteOrigin.exec(o.note || "");
+      if (n) exchangeOrigins.add(n[1]);
     };
-    const units = await unitsP;
-    totals.unitsSold = units.unitsSold;
-    totals.unitsGross = units.unitsGross ?? null;
-    totals.unitsCancelled = units.unitsCancelled ?? null;
-    if (units.unitsError) console.error("[worker] handleShopify units query failed:", units.unitsError);
-    return json({ totals, meta: { domain, since, until, currency: "INR", unitsError: units.unitsError || null } }, 200, cors);
+    (orders.list || []).forEach((o) => { if (isExchangeOrder(o)) markExchange(o); });
+    /* EXC-named rows whose order was created outside the range (e.g. a later
+       return on an exchange order) are caught by the name check. */
+    rows.forEach((row) => { if (isExchangeOrder({ name: row.order_name })) markExchange({ name: row.order_name }); });
+
+    const totals = { orders: 0, grossSales: 0, discounts: 0, returns: 0, netSales: 0, shippingCharges: 0, taxes: 0, totalSales: 0, averageOrderValue: 0 };
+    let aovWeighted = 0, exchangeReturns = 0;
+    rows.forEach((row) => {
+      if (exchangeNames.has(row.order_name)) return;
+      let ret = num(row.returns);
+      if (exchangeOrigins.has(row.order_name)) { exchangeReturns += Math.abs(ret); ret = 0; }
+      const ord = Math.round(num(row.orders));
+      totals.orders += ord;
+      totals.grossSales += num(row.gross_sales);
+      totals.discounts += Math.abs(num(row.discounts));
+      totals.returns += Math.abs(ret);
+      /* net/total = gross − discounts − returns (+ shipping/tax for total):
+         add back any exchange return that was zeroed above. */
+      totals.netSales += num(row.net_sales) + (ret - num(row.returns));
+      totals.shippingCharges += num(row.shipping_charges);
+      totals.taxes += num(row.taxes);
+      totals.totalSales += num(row.total_sales) + (ret - num(row.returns));
+      if (ord > 0) aovWeighted += num(row.average_order_value) * ord;  // Shopify's own per-order AOV basis
+    });
+    totals.averageOrderValue = totals.orders > 0 ? aovWeighted / totals.orders : 0;
+
+    /* Units Sold = Σ currentQuantity (via currentSubtotalLineItemsQuantity) on
+       non-test, non-cancelled, non-exchange orders. currentQuantity drops for
+       items removed by an order edit; it does NOT drop for returns/refunds. */
+    totals.unitsSold = null; totals.unitsGross = null; totals.unitsCancelled = null;
+    if (orders.list) {
+      let gross = 0, cancelled = 0, sold = 0;
+      orders.list.forEach((o) => {
+        if (o.test || exchangeNames.has(o.name)) return;
+        const qn = Number(o.subtotalLineItemsQuantity) || 0;
+        gross += qn;
+        if (o.cancelledAt) cancelled += qn;
+        else sold += Number(o.currentSubtotalLineItemsQuantity) || 0;
+      });
+      totals.unitsSold = sold; totals.unitsGross = gross; totals.unitsCancelled = cancelled;
+    }
+    const exchangeOrders = rows.filter((row) => exchangeNames.has(row.order_name) && num(row.orders) > 0).map((row) => row.order_name);
+    return json({ totals, meta: {
+      domain, since, until, currency: "INR",
+      exchangeOrdersExcluded: exchangeOrders.length,
+      exchangeOrderNames: exchangeOrders,
+      exchangeReturnsExcluded: Math.round(exchangeReturns * 100) / 100,
+      exchangeCheck: orders.list ? "name+tag+note" : "name-only (orders lookup failed)",
+      unitsError: orders.error || null
+    } }, 200, cors);
   } catch (e) {
     return json({ error: String(e.message || e) }, 500, cors);
   }
